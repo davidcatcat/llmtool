@@ -1,0 +1,267 @@
+"""Strict shape validator for project-scoped trust objects (A13.1 section 4.2).
+
+Validates an already-parsed project trust mapping without performing file I/O
+for loading, git ref-format subprocess checks, live GitHub identity checks,
+digest/registry binding, or policy evaluation.
+"""
+
+from __future__ import annotations
+
+import os
+import pwd
+import re
+import sys
+
+from llmtool import trust
+from llmtool.project_checks import ProjectChecksError, validate_project_checks
+
+_TOP_LEVEL_KEYS = frozenset({
+    "schema_version",
+    "project_id",
+    "repository_identity",
+    "root_identity",
+    "canonical_root",
+    "workspace_root",
+    "tasks_root",
+    "repository",
+    "target_branch",
+    "github_identity",
+    "permissions",
+    "ci_trust",
+    "checks",
+    "tools",
+})
+_DECLARED_KEYS = _TOP_LEVEL_KEYS | {"data_class", "allowed_providers"}
+_DATA_CLASSES = frozenset({"PUBLIC", "INTERNAL", "RESTRICTED", "LOCAL_ONLY"})
+# Project code routes named by worker_dispatch.worker_key_for, excluding
+# the retired direct gateway route. Reviewer identities are not provider names.
+PROJECT_PROVIDERS = frozenset({"claude", "codex", "opencode", "agy", "gw-agent"})
+_REPOSITORY_IDENTITY_KEYS = frozenset({"host", "repository_id"})
+_ROOT_IDENTITY_KEYS = frozenset({"canonical_root", "git_dir"})
+_DEVICE_INODE_KEYS = frozenset({"device", "inode"})
+_REPOSITORY_BASE_KEYS = frozenset({"slug", "allowed_origins"})
+_REPOSITORY_WITH_REFS_KEYS = frozenset({"slug", "allowed_origins", "approval_refs"})
+_GITHUB_IDENTITY_KEYS = frozenset({"login", "user_id"})
+_PERMISSION_KEYS = frozenset({
+    "worktree_write",
+    "branch_push",
+    "pull_request_write",
+    "issue_write",
+    "merge",
+})
+
+_TARGET_BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}\Z")
+_GITHUB_LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}\Z")
+
+_PLACEHOLDER_APPROVAL_REFS = {
+    "reviewer_host_policy_issue": 1,
+    "worker_dispatch_issue": 1,
+    "worker_dispatch_evidence_pr": 1,
+    "retain_release_issues": [1],
+}
+_PLACEHOLDER_CI_TRUST = {
+    "mode": "github-hosted",
+    "github_actions_app_id": 15368,
+    "workflows": [
+        {
+            "path": ".github/workflows/placeholder.yml",
+            "name": "Placeholder",
+            "runner_names": None,
+            "runner_labels": ["ubuntu-latest"],
+            "code_check": "code",
+            "docs_check": "docs",
+        }
+    ],
+    "not_run_checks": [],
+}
+
+
+def _require_int(value, *, minimum):
+    if type(value) is not int or value < minimum:
+        trust._fail("TRUST_SCHEMA_INVALID")
+
+
+def _validate_project_id(project_id):
+    # project_id is syntax-checked only for type and length here; the strict
+    # project key rule (section 2.1) arrives separately.
+    if type(project_id) is not str or not 1 <= len(project_id) <= 64:
+        trust._fail("TRUST_SCHEMA_INVALID")
+
+
+def _validate_repository_identity(repo_identity):
+    trust._exact(repo_identity, _REPOSITORY_IDENTITY_KEYS)
+    if type(repo_identity["host"]) is not str or repo_identity["host"] != "github.com":
+        trust._fail("TRUST_SCHEMA_INVALID")
+    _require_int(repo_identity["repository_id"], minimum=1)
+
+
+def _validate_root_identity(root_identity):
+    trust._exact(root_identity, _ROOT_IDENTITY_KEYS)
+    for key in ("canonical_root", "git_dir"):
+        entry = root_identity[key]
+        trust._exact(entry, _DEVICE_INODE_KEYS)
+        _require_int(entry["device"], minimum=0)
+        _require_int(entry["inode"], minimum=0)
+
+
+def _validate_github_identity(github_identity):
+    trust._exact(github_identity, _GITHUB_IDENTITY_KEYS)
+    login = github_identity["login"]
+    if type(login) is not str or _GITHUB_LOGIN.fullmatch(login) is None:
+        trust._fail("TRUST_SCHEMA_INVALID")
+    _require_int(github_identity["user_id"], minimum=1)
+
+
+def _validate_permissions(permissions):
+    trust._exact(permissions, _PERMISSION_KEYS)
+    for key in _PERMISSION_KEYS:
+        if type(permissions[key]) is not bool:
+            trust._fail("TRUST_SCHEMA_INVALID")
+
+
+def _validate_declaration(value):
+    data_class = value["data_class"]
+    providers = value["allowed_providers"]
+    if type(data_class) is not str or data_class not in _DATA_CLASSES:
+        trust._fail("TRUST_SCHEMA_INVALID")
+    if type(providers) is not list or not providers:
+        trust._fail("TRUST_SCHEMA_INVALID")
+    seen = set()
+    for provider in providers:
+        if type(provider) is not str or provider not in PROJECT_PROVIDERS or provider in seen:
+            trust._fail("TRUST_SCHEMA_INVALID")
+        seen.add(provider)
+
+
+def _project_ci_trust_for_legacy(ci_trust):
+    """Return a ci_trust view that llmtool's own both-kinds rule accepts.
+
+    A project needs at least one check name across its workflows, while the
+    rule for llmtool's own settings requires both a code and a docs name. When
+    a project names only one kind, fill the missing kind in this temporary view
+    only; the caller's document and every value it stores stay as written.
+    """
+    if ci_trust is None:
+        return _PLACEHOLDER_CI_TRUST
+    if type(ci_trust) is not dict:
+        return ci_trust
+    workflows = ci_trust.get("workflows")
+    if type(workflows) is not list or not workflows:
+        return ci_trust
+    workflow_keys = {
+        "path", "name", "runner_names", "runner_labels", "code_check", "docs_check",
+    }
+    names = set()
+    has_code = has_docs = False
+    for workflow in workflows:
+        if type(workflow) is not dict or set(workflow) != workflow_keys:
+            return ci_trust
+        for field in ("code_check", "docs_check"):
+            check = workflow[field]
+            if check is None:
+                continue
+            if type(check) is not str:
+                return ci_trust
+            names.add(check)
+            if field == "code_check":
+                has_code = True
+            else:
+                has_docs = True
+    if has_code and has_docs:
+        return ci_trust
+    if not has_code and not has_docs:
+        return ci_trust
+    missing_field = "docs_check" if has_code else "code_check"
+    filler = "llmtool-legacy-check"
+    while filler in names:
+        filler += "-x"
+    filled_workflows = []
+    filled = False
+    for workflow in workflows:
+        if not filled and workflow[missing_field] is None:
+            workflow = {**workflow, missing_field: filler}
+            filled = True
+        filled_workflows.append(workflow)
+    return {**ci_trust, "workflows": filled_workflows}
+
+
+def _build_legacy_view(value):
+    repository = value["repository"]
+    if type(repository) is not dict or set(repository) not in (
+        _REPOSITORY_BASE_KEYS,
+        _REPOSITORY_WITH_REFS_KEYS,
+    ):
+        trust._fail("TRUST_SCHEMA_INVALID")
+    if "approval_refs" in repository:
+        repo_for_legacy = repository
+    else:
+        repo_for_legacy = {**repository, "approval_refs": _PLACEHOLDER_APPROVAL_REFS}
+
+    ci_trust = value["ci_trust"]
+    ci_for_legacy = _project_ci_trust_for_legacy(ci_trust)
+
+    return {
+        "schema_version": 1,
+        "canonical_root": value["canonical_root"],
+        "workspace_root": value["workspace_root"],
+        "tasks_root": value["tasks_root"],
+        "repository": repo_for_legacy,
+        "ci_trust": ci_for_legacy,
+        "tools": value["tools"],
+    }
+
+
+def _validate_checks(checks, ci_trust):
+    # The list validator owns the fixed refusal codes; surface the same code
+    # as a TrustError so every project trust refusal has one exception type.
+    try:
+        validate_project_checks(checks, ci_trust)
+    except ProjectChecksError as error:
+        trust._fail(error.code)
+
+
+def _resolve_uid_and_home(uid, home):
+    if os.name != "posix" or sys.platform.startswith("win"):
+        trust._fail("TRUST_UNSUPPORTED_PLATFORM")
+    if uid is None:
+        if not hasattr(os, "geteuid"):
+            trust._fail("TRUST_UNSUPPORTED_PLATFORM")
+        uid = os.geteuid()
+    if home is None:
+        try:
+            home = pwd.getpwuid(uid).pw_dir
+        except (KeyError, OSError):
+            trust._fail("TRUST_HOME_INVALID")
+    if not trust._absolute_normalized(home) or os.path.realpath(home) != home:
+        trust._fail("TRUST_HOME_INVALID")
+    return uid, home
+
+
+def validate_project_trust(value, *, uid=None, home=None):
+    """Validate in place without adding defaults to undeclared records."""
+    if type(value) is dict and "data_class" in value:
+        trust._exact(value, _DECLARED_KEYS)
+        _validate_declaration(value)
+    else:
+        trust._exact(value, _TOP_LEVEL_KEYS)
+    if type(value["schema_version"]) is not int or value["schema_version"] != 1:
+        trust._fail("TRUST_SCHEMA_VERSION_UNSUPPORTED")
+
+    _validate_project_id(value["project_id"])
+    _validate_repository_identity(value["repository_identity"])
+    _validate_root_identity(value["root_identity"])
+
+    target_branch = value["target_branch"]
+    if type(target_branch) is not str or _TARGET_BRANCH.fullmatch(target_branch) is None:
+        trust._fail("TRUST_SCHEMA_INVALID")
+
+    _validate_github_identity(value["github_identity"])
+    _validate_permissions(value["permissions"])
+
+    legacy_view = _build_legacy_view(value)
+    trust._validate_schema(legacy_view)
+    _validate_checks(value["checks"], value["ci_trust"])
+
+    resolved_uid, resolved_home = _resolve_uid_and_home(uid, home)
+    trust._validate_roots(legacy_view, resolved_uid, resolved_home)
+    trust._validate_tools(value["tools"], resolved_uid)
